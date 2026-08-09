@@ -663,7 +663,18 @@ class SQLiteIndex(DocIndex):
                 # Validate all documents first (fail fast)
                 for doc_id, term_freq, filename, filepath in documents:
                     self._validate_add_document_inputs(doc_id, term_freq, filepath)
-                    self._validate_document_id(session, doc_id)
+
+                # Bulk existence check instead of one query per document
+                doc_ids = [doc_id for doc_id, _, _, _ in documents]
+                for i in range(0, len(doc_ids), SQLITE_MAX_VARIABLES):
+                    id_chunk = doc_ids[i : i + SQLITE_MAX_VARIABLES]
+                    existing_doc_id = (
+                        session.query(Document.doc_id)
+                        .filter(Document.doc_id.in_(id_chunk))
+                        .first()
+                    )
+                    if existing_doc_id:
+                        raise DocumentExistsError(existing_doc_id[0])
 
                 # Aggregate all term frequencies across all documents
                 global_term_frequencies: dict[str, int] = {}
