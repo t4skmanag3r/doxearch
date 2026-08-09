@@ -150,3 +150,30 @@ def test_spacy_tokenizer_lemmatization_disabled(spacy_tokenizer):
     assert "runs" in tokens
     assert "ran" in tokens
     assert "run" not in tokens
+
+
+def test_spacy_tokenizer_tokenize_batch_matches_tokenize(spacy_tokenizer):
+    """Test that tokenize_batch(n_process=1) matches calling tokenize() per text."""
+    texts = [
+        "Hello world! This is a test.",
+        "The quick brown fox jumps over the lazy dog.",
+        "",
+    ]
+
+    expected = [spacy_tokenizer.tokenize(text) for text in texts]
+    result = spacy_tokenizer.tokenize_batch(texts, n_process=1)
+
+    assert result == expected
+
+
+def test_spacy_tokenizer_tokenize_batch_lemmatization(
+    spacy_tokenizer_with_lemmatization,
+):
+    """Test that tokenize_batch(n_process=1) applies lemmatization like tokenize()."""
+    texts = ["running runs ran"]
+
+    expected = [spacy_tokenizer_with_lemmatization.tokenize(text) for text in texts]
+    result = spacy_tokenizer_with_lemmatization.tokenize_batch(texts, n_process=1)
+
+    assert result == expected
+    assert "run" in result[0]

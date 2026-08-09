@@ -5,6 +5,7 @@ import pytest
 from sqlalchemy import inspect
 
 from doxearch.doc_index.sqlite_index.exceptions import (
+    DatabaseOperationError,
     DocumentExistsError,
     DocumentNotFoundError,
 )
@@ -490,3 +491,136 @@ def test_update_document(index):
         index.update_document(
             "non_existent_doc", {"term": 1}, "fake.pdf", "/path/to/fake.pdf"
         )
+
+
+def test_add_documents_batch(index):
+    """Test that add_documents_batch adds multiple documents and populates all related tables."""
+    documents = [
+        ("doc_1", {"search": 3, "engine": 2, "document": 2}, "doc1.pdf", "/path/to/doc1.pdf"),
+        ("doc_2", {"search": 5, "indexing": 1, "retrieval": 1}, "doc2.pdf", "/path/to/doc2.pdf"),
+        ("doc_3", {"search": 1, "engine": 4}, "doc3.pdf", "/path/to/doc3.pdf"),
+    ]
+
+    index.add_documents_batch(documents)
+
+    assert index.get_document_count() == 3
+
+    session = index.Session()
+    try:
+        # Verify document records
+        doc1 = session.query(Document).filter_by(doc_id="doc_1").first()
+        assert doc1 is not None
+        assert doc1.filename == "doc1.pdf"
+        assert doc1.file_path == "/path/to/doc1.pdf"
+        assert doc1.term_count == 7  # 3 + 2 + 2
+        assert doc1.unique_terms == 3
+
+        doc2 = session.query(Document).filter_by(doc_id="doc_2").first()
+        assert doc2 is not None
+        assert doc2.term_count == 7  # 5 + 1 + 1
+
+        doc3 = session.query(Document).filter_by(doc_id="doc_3").first()
+        assert doc3 is not None
+        assert doc3.term_count == 5  # 1 + 4
+
+        # Verify inverted index entries
+        inverted_entries_1 = session.query(InvertedIndex).filter_by(doc_id="doc_1").all()
+        assert len(inverted_entries_1) == 3
+        for entry in inverted_entries_1:
+            assert entry.term_frequency == documents[0][1][entry.term]
+
+        # Verify document frequency entries aggregated across the batch
+        search_df = session.query(DocumentFrequency).filter_by(term="search").first()
+        assert search_df.doc_count == 3
+        assert search_df.total_frequency == 9  # 3 + 5 + 1
+
+        engine_df = session.query(DocumentFrequency).filter_by(term="engine").first()
+        assert engine_df.doc_count == 2
+        assert engine_df.total_frequency == 6  # 2 + 4
+
+        retrieval_df = session.query(DocumentFrequency).filter_by(term="retrieval").first()
+        assert retrieval_df.doc_count == 1
+        assert retrieval_df.total_frequency == 1
+
+        # Verify corpus statistics
+        corpus_stat = (
+            session.query(CorpusStats).filter_by(stat_name="total_documents").first()
+        )
+        assert corpus_stat.stat_value == 3
+    finally:
+        session.close()
+
+
+def test_add_documents_batch_empty_list(index):
+    """Test that add_documents_batch is a no-op for an empty list."""
+    index.add_documents_batch([])
+    assert index.get_document_count() == 0
+
+
+def test_add_documents_batch_duplicate_rolls_back(index):
+    """Test that a duplicate doc_id in the batch raises and rolls back all-or-nothing."""
+    # Seed an existing document via add_documents_batch itself
+    index.add_documents_batch(
+        [("doc_1", {"search": 3, "engine": 2}, "doc1.pdf", "/path/to/doc1.pdf")]
+    )
+    assert index.get_document_count() == 1
+
+    # Attempt a batch that includes doc_1 again alongside new documents
+    conflicting_batch = [
+        ("doc_2", {"python": 4}, "doc2.pdf", "/path/to/doc2.pdf"),
+        ("doc_1", {"duplicate": 1}, "doc1_dup.pdf", "/path/to/doc1_dup.pdf"),
+        ("doc_3", {"code": 2}, "doc3.pdf", "/path/to/doc3.pdf"),
+    ]
+
+    with pytest.raises(DatabaseOperationError) as exc_info:
+        index.add_documents_batch(conflicting_batch)
+
+    assert isinstance(exc_info.value.__cause__, DocumentExistsError)
+    assert exc_info.value.__cause__.document_id == "doc_1"
+
+    # Verify nothing from the failed batch was committed (all-or-nothing)
+    assert index.get_document_count() == 1
+
+    session = index.Session()
+    try:
+        assert session.query(Document).filter_by(doc_id="doc_2").first() is None
+        assert session.query(Document).filter_by(doc_id="doc_3").first() is None
+        assert session.query(DocumentFrequency).filter_by(term="python").first() is None
+        assert session.query(DocumentFrequency).filter_by(term="code").first() is None
+
+        # Original document untouched
+        doc1 = session.query(Document).filter_by(doc_id="doc_1").first()
+        assert doc1.filename == "doc1.pdf"
+
+        corpus_stat = (
+            session.query(CorpusStats).filter_by(stat_name="total_documents").first()
+        )
+        assert corpus_stat.stat_value == 1
+    finally:
+        session.close()
+
+
+def test_check_bulk_documents_exist(index):
+    """Test that check_bulk_documents_exist correctly reports existence for a mixed list."""
+    index.add_documents_batch(
+        [
+            ("doc_1", {"search": 3}, "doc1.pdf", "/path/to/doc1.pdf"),
+            ("doc_2", {"engine": 2}, "doc2.pdf", "/path/to/doc2.pdf"),
+        ]
+    )
+
+    result = index.check_bulk_documents_exist(
+        ["doc_1", "doc_2", "doc_missing", "doc_also_missing"]
+    )
+
+    assert result == {
+        "doc_1": True,
+        "doc_2": True,
+        "doc_missing": False,
+        "doc_also_missing": False,
+    }
+
+
+def test_check_bulk_documents_exist_empty_list(index):
+    """Test that check_bulk_documents_exist returns an empty dict for an empty input list."""
+    assert index.check_bulk_documents_exist([]) == {}
