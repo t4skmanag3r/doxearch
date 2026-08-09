@@ -1,3 +1,4 @@
+import multiprocessing
 import os
 import platform
 import subprocess
@@ -1606,4 +1607,7 @@ def main():
 
 
 if __name__ == "__main__":
+    # Required so that indexing worker processes (spawned for parallel
+    # parsing/tokenization) behave correctly in a frozen/Nuitka-built exe.
+    multiprocessing.freeze_support()
     main()

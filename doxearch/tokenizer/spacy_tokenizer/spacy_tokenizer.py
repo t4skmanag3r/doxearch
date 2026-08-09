@@ -2,6 +2,7 @@ from pathlib import Path
 
 import spacy
 from snowballstemmer import stemmer
+from spacy.tokens import Doc
 
 from doxearch.tokenizer.tokenizer import Tokenizer
 
@@ -115,8 +116,38 @@ class SpacyTokenizer(Tokenizer):
             List of tokens (lemmatized/stemmed if enabled)
         """
         doc = self.nlp(text.lower())
+        return self._extract_tokens(doc)
 
-        # Filter out punctuation and spaces
+    def tokenize_batch(
+        self, texts: list[str], n_process: int = 1, batch_size: int = 50
+    ) -> list[list[str]]:
+        """Tokenize multiple texts using spaCy's batched pipe processing.
+
+        Uses `nlp.pipe`, which spaCy can itself fan out across worker
+        processes (`n_process`). Each worker re-derives the pipeline from
+        this already-configured `self.nlp` instance, so model path,
+        disabled components, etc. stay consistent without having to be
+        re-specified by the caller.
+
+        Args:
+            texts: Input texts to tokenize
+            n_process: Number of processes for spaCy to use internally
+                (1 disables multiprocessing)
+            batch_size: Number of texts handed to each worker at a time
+
+        Returns:
+            List of token lists (lemmatized/stemmed if enabled), one per
+            input text, in the same order as `texts`
+        """
+        docs = self.nlp.pipe(
+            (text.lower() for text in texts),
+            n_process=n_process,
+            batch_size=batch_size,
+        )
+        return [self._extract_tokens(doc) for doc in docs]
+
+    def _extract_tokens(self, doc: Doc) -> list[str]:
+        """Extract tokens from a spaCy Doc, applying stemming/lemmatization."""
         tokens = [
             token.text for token in doc if not token.is_punct and not token.is_space
         ]

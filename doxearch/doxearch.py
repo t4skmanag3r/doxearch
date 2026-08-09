@@ -1,6 +1,7 @@
 import os
 import time
 from collections import Counter
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Optional
@@ -18,7 +19,57 @@ from doxearch.tokenizer.tokenizer import Tokenizer
 from doxearch.utils.file_hash import compute_file_hash
 
 
+def _parse_document(
+    file_path: Path, pdf_parser: PDFParser, docx_parser: DocxParser
+) -> Optional[str]:
+    """Parse a single document into raw text.
+
+    Args:
+        file_path: Path to the document
+        pdf_parser: Parser to use for .pdf files
+        docx_parser: Parser to use for .docx files
+
+    Returns:
+        Extracted text, or None if the file type is unsupported or the
+        document has no extractable text
+    """
+    file_extension = file_path.suffix.lower()
+
+    if file_extension == ".pdf":
+        text = pdf_parser.parse(file_path)
+    elif file_extension == ".docx":
+        text = docx_parser.parse(file_path)
+    else:
+        return None
+
+    return text if text.strip() else None
+
+
+def _parse_document_worker(file_path_str: str) -> tuple[str, Optional[str]]:
+    """Parse a single document in a worker process.
+
+    Parsers are cheap to construct (unlike the tokenizer's spaCy model), so
+    each call simply builds its own - no shared/initialized worker state
+    is needed.
+
+    Args:
+        file_path_str: Path to the document, as a string (for picklability)
+
+    Returns:
+        Tuple of (file_path_str, extracted text or None)
+    """
+    file_path = Path(file_path_str)
+    text = _parse_document(file_path, PDFParser(), DocxParser())
+    return file_path_str, text
+
+
 class Doxearch:
+    # Minimum documents per worker before spaCy's own multiprocessing
+    # (n_process) is worth its per-worker/per-document IPC overhead.
+    # Benchmarked with en_core_web_sm (parser/ner disabled): below this,
+    # single-process tokenize_batch consistently wins.
+    _MIN_DOCS_PER_TOKENIZE_WORKER = 20
+
     def __init__(
         self,
         folder_path: Path,
@@ -196,6 +247,12 @@ class Doxearch:
     ) -> tuple[int, int, float, float, float]:
         """Process documents and index them in batches.
 
+        Documents are processed one batch at a time: parsing (PDF/DOCX text
+        extraction) is fanned out across worker processes, then the parsed
+        texts are tokenized together in a single batched spaCy call, before
+        being indexed. This keeps memory bounded to one batch at a time
+        while parallelizing the CPU-bound parse and tokenize steps.
+
         Args:
             files: List of file paths to process
             file_hashes: Mapping of file paths to their hashes
@@ -204,103 +261,116 @@ class Doxearch:
         Returns:
             Tuple of (indexed_count, skipped_count, parse_time, tokenize_time, index_time)
         """
-        documents_batch = []
         indexed_count = 0
         skipped_count = 0
-        parse_time = 0
-        tokenize_time = 0
-        index_time = 0
+        parse_time = 0.0
+        tokenize_time = 0.0
+        index_time = 0.0
 
-        for file_path in files:
-            try:
-                # Parse and tokenize document
-                doc_id = file_hashes[str(file_path)]
-                term_counts, parse_duration, tokenize_duration = (
-                    self._parse_and_tokenize_document(file_path)
-                )
+        parse_workers = max(1, min((os.cpu_count() or 1) - 1, 4))
+        print(f"Parsing with up to {parse_workers} worker process(es)\n")
 
-                parse_time += parse_duration
-                tokenize_time += tokenize_duration
+        for chunk_start in range(0, len(files), batch_size):
+            chunk = files[chunk_start : chunk_start + batch_size]
 
-                if term_counts is None:
+            parsed_texts, chunk_parse_time = self._parse_files(chunk, parse_workers)
+            parse_time += chunk_parse_time
+
+            parsed_files = [
+                (file_path, parsed_texts[str(file_path)])
+                for file_path in chunk
+                if parsed_texts[str(file_path)] is not None
+            ]
+            skipped_count += len(chunk) - len(parsed_files)
+
+            if not parsed_files:
+                continue
+
+            # spaCy's own multiprocessing (n_process) pays a per-worker,
+            # per-document IPC/serialization cost to ship Docs back from
+            # worker processes. Below roughly _MIN_DOCS_PER_TOKENIZE_WORKER
+            # documents per worker, that cost exceeds the parallelism gain
+            # (benchmarked), so fall back to single-process tokenization.
+            tokenize_n_process = (
+                parse_workers
+                if len(parsed_files) >= parse_workers * self._MIN_DOCS_PER_TOKENIZE_WORKER
+                else 1
+            )
+
+            tokenize_start = time.time()
+            token_lists = self.tokenizer.tokenize_batch(
+                [text for _, text in parsed_files], n_process=tokenize_n_process
+            )
+            tokenize_time += time.time() - tokenize_start
+
+            documents_batch = []
+            for (file_path, _), tokens in zip(parsed_files, token_lists):
+                if not tokens:
+                    print(f"Skipped document with no tokens: {file_path.name}")
                     skipped_count += 1
                     continue
 
-                # Add to batch
+                term_counts = dict(Counter(tokens))
+                doc_id = file_hashes[str(file_path)]
                 documents_batch.append(
                     (doc_id, term_counts, file_path.name, str(file_path))
                 )
+                print(f"Processed: {file_path.name} (terms: {len(term_counts)} unique)")
 
-                # Insert batch when it reaches batch_size
-                if len(documents_batch) >= batch_size:
-                    batch_index_time = self._index_batch(documents_batch)
-                    index_time += batch_index_time
-                    indexed_count += len(documents_batch)
-                    print(f"Indexed batch: {indexed_count}/{len(files)}")
-                    documents_batch = []
-
-            except Exception as e:
-                print(f"Error processing {file_path.name}: {e}")
-                skipped_count += 1
-
-        # Insert remaining documents
-        if documents_batch:
-            batch_index_time = self._index_batch(documents_batch)
-            index_time += batch_index_time
-            indexed_count += len(documents_batch)
-            print(f"Indexed final batch: {indexed_count}/{len(files)}")
+            if documents_batch:
+                batch_index_time = self._index_batch(documents_batch)
+                index_time += batch_index_time
+                indexed_count += len(documents_batch)
+                print(f"Indexed batch: {indexed_count}/{len(files)}\n")
 
         return indexed_count, skipped_count, parse_time, tokenize_time, index_time
 
-    def _parse_and_tokenize_document(
-        self, file_path: Path
-    ) -> tuple[dict[str, int] | None, float, float]:
-        """Parse and tokenize a single document.
+    def _parse_files(
+        self, files: list[Path], max_workers: int
+    ) -> tuple[dict[str, Optional[str]], float]:
+        """Parse a batch of files into raw text.
+
+        Uses a process pool when there's more than one file to parse and
+        more than one worker available; otherwise parses in-process to
+        avoid pointless process-pool startup overhead.
 
         Args:
-            file_path: Path to the document
+            files: Files to parse
+            max_workers: Maximum number of worker processes to use
 
         Returns:
-            Tuple of (term_counts or None if skipped, parse_time, tokenize_time)
+            Tuple of (file path string -> extracted text or None, time taken)
         """
-        # Parse document based on file extension
-        parse_start = time.time()
-        file_extension = file_path.suffix.lower()
+        start = time.time()
+        parsed: dict[str, Optional[str]] = {}
 
-        if file_extension == ".pdf":
-            text = self.pdf_doc_parser.parse(file_path)
-        elif file_extension == ".docx":
-            text = self.docx_doc_parser.parse(file_path)
-        else:
-            print(f"Unsupported file type: {file_path.name}")
-            return None, 0, 0
+        if max_workers <= 1 or len(files) <= 1:
+            for file_path in files:
+                try:
+                    parsed[str(file_path)] = _parse_document(
+                        file_path, self.pdf_doc_parser, self.docx_doc_parser
+                    )
+                except Exception as e:
+                    print(f"Error parsing {file_path.name}: {e}")
+                    parsed[str(file_path)] = None
+            return parsed, time.time() - start
 
-        parse_time = time.time() - parse_start
+        with ProcessPoolExecutor(max_workers=max_workers) as executor:
+            future_to_file = {
+                executor.submit(_parse_document_worker, str(file_path)): file_path
+                for file_path in files
+            }
 
-        if not text.strip():
-            print(f"Skipped empty document: {file_path.name}")
-            return None, parse_time, 0
+            for future in as_completed(future_to_file):
+                file_path = future_to_file[future]
+                try:
+                    file_path_str, text = future.result()
+                    parsed[file_path_str] = text
+                except Exception as e:
+                    print(f"Error parsing {file_path.name}: {e}")
+                    parsed[str(file_path)] = None
 
-        # Tokenize
-        tokenize_start = time.time()
-        tokens = self.tokenizer.tokenize(text)
-        tokenize_time = time.time() - tokenize_start
-
-        if not tokens:
-            print(f"Skipped document with no tokens: {file_path.name}")
-            return None, parse_time, tokenize_time
-
-        term_counts = dict(Counter(tokens))
-
-        # Log successful processing
-        print(
-            f"Processed: {file_path.name} "
-            f"(parse: {parse_time*1000:.0f}ms, "
-            f"tokenize: {tokenize_time*1000:.0f}ms, "
-            f"terms: {len(term_counts)} unique)"
-        )
-
-        return term_counts, parse_time, tokenize_time
+        return parsed, time.time() - start
 
     def _print_indexing_summary(
         self,
