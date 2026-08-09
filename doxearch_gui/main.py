@@ -1346,6 +1346,15 @@ class DoxearchGUI(QMainWindow):
             # Get directory info before removing
             dir_info = self.context_manager.get_directory_info(directory_path)
 
+            # Close and release the SQLite index if it's the currently loaded
+            # directory, otherwise its open file handle blocks deletion on Windows
+            if (
+                self.current_doxearch
+                and str(self.current_doxearch.folder_path) == directory_path
+            ):
+                self.current_doxearch.index.close()
+                self.current_doxearch = None
+
             # Remove from context manager
             self.context_manager.remove_indexed_directory(directory_path)
 
