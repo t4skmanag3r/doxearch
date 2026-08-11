@@ -4,7 +4,7 @@ from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Optional
+from typing import Callable, Optional
 
 from doxearch.doc_index.doc_index import DocIndex
 from doxearch.doc_parser.parsers.docx_parser import DocxParser
@@ -91,11 +91,19 @@ class Doxearch:
         self.docx_doc_parser = DocxParser()
         self.fuzzy_threshold = fuzzy_threshold
 
-    def index_folder(self, batch_size: int = 100):
+    def index_folder(
+        self,
+        batch_size: int = 100,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+    ):
         """Index all PDF and DOCX documents in a folder using batch database operations.
 
         Args:
             batch_size: Number of documents to insert in a single batch (default: 100)
+            progress_callback: Optional callback(processed, total, status_message),
+                called as documents move through the pipeline. `total` is 0 during
+                the pre-processing phases (hashing/checking/cleanup), before the
+                number of documents actually needing indexing is known.
 
         Raises:
             DirectoryNotFoundError: If the indexed folder no longer exists
@@ -119,11 +127,19 @@ class Doxearch:
         print(
             f"Found {len(pdf_files)} PDF files and {len(docx_files)} DOCX files to process\n"
         )
+        if progress_callback:
+            progress_callback(
+                0,
+                0,
+                f"Found {len(pdf_files)} PDF files and {len(docx_files)} DOCX files",
+            )
 
         # Compute file hashes
         file_hashes, hash_time = self._compute_file_hashes(files)
 
         # Check which documents already exist
+        if progress_callback:
+            progress_callback(0, 0, "Checking which documents are already indexed...")
         documents_exist, check_time = self._check_existing_documents(file_hashes)
 
         # Clean up documents that no longer exist
@@ -136,13 +152,21 @@ class Doxearch:
 
         if not filtered_files:
             print("No new documents to index.")
+            if progress_callback:
+                progress_callback(0, 0, "No new documents to index.")
             return
 
         print(f"Processing {len(filtered_files)} new documents\n")
+        if progress_callback:
+            progress_callback(
+                0, len(filtered_files), f"Processing {len(filtered_files)} new documents"
+            )
 
         # Process and index documents in batches
         indexed_count, skipped_count, parse_time, tokenize_time, index_time = (
-            self._process_and_index_documents(filtered_files, file_hashes, batch_size)
+            self._process_and_index_documents(
+                filtered_files, file_hashes, batch_size, progress_callback
+            )
         )
 
         total_time = time.time() - start_time
@@ -243,7 +267,11 @@ class Doxearch:
         ]
 
     def _process_and_index_documents(
-        self, files: list[Path], file_hashes: dict[str, str], batch_size: int
+        self,
+        files: list[Path],
+        file_hashes: dict[str, str],
+        batch_size: int,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
     ) -> tuple[int, int, float, float, float]:
         """Process documents and index them in batches.
 
@@ -257,6 +285,8 @@ class Doxearch:
             files: List of file paths to process
             file_hashes: Mapping of file paths to their hashes
             batch_size: Number of documents per batch
+            progress_callback: Optional callback(processed, total, status_message)
+                called once per file processed and once per batch indexed
 
         Returns:
             Tuple of (indexed_count, skipped_count, parse_time, tokenize_time, index_time)
@@ -266,6 +296,8 @@ class Doxearch:
         parse_time = 0.0
         tokenize_time = 0.0
         index_time = 0.0
+        total = len(files)
+        processed = 0
 
         parse_workers = max(1, min((os.cpu_count() or 1) - 1, 4))
         print(f"Parsing with up to {parse_workers} worker process(es)\n")
@@ -281,7 +313,15 @@ class Doxearch:
                 for file_path in chunk
                 if parsed_texts[str(file_path)] is not None
             ]
-            skipped_count += len(chunk) - len(parsed_files)
+            unparsable_count = len(chunk) - len(parsed_files)
+            skipped_count += unparsable_count
+
+            if unparsable_count:
+                processed += unparsable_count
+                if progress_callback:
+                    progress_callback(
+                        processed, total, f"Skipped {unparsable_count} unparsable file(s)"
+                    )
 
             if not parsed_files:
                 continue
@@ -305,9 +345,14 @@ class Doxearch:
 
             documents_batch = []
             for (file_path, _), tokens in zip(parsed_files, token_lists):
+                processed += 1
                 if not tokens:
                     print(f"Skipped document with no tokens: {file_path.name}")
                     skipped_count += 1
+                    if progress_callback:
+                        progress_callback(
+                            processed, total, f"Skipped (no tokens): {file_path.name}"
+                        )
                     continue
 
                 term_counts = dict(Counter(tokens))
@@ -316,12 +361,18 @@ class Doxearch:
                     (doc_id, term_counts, file_path.name, str(file_path))
                 )
                 print(f"Processed: {file_path.name} (terms: {len(term_counts)} unique)")
+                if progress_callback:
+                    progress_callback(processed, total, f"Processed: {file_path.name}")
 
             if documents_batch:
                 batch_index_time = self._index_batch(documents_batch)
                 index_time += batch_index_time
                 indexed_count += len(documents_batch)
                 print(f"Indexed batch: {indexed_count}/{len(files)}\n")
+                if progress_callback:
+                    progress_callback(
+                        processed, total, f"Indexed batch ({indexed_count}/{total} indexed)"
+                    )
 
         return indexed_count, skipped_count, parse_time, tokenize_time, index_time
 

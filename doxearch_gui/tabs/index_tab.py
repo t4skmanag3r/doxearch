@@ -115,6 +115,12 @@ class IndexTab(QWidget):
 
         self.context.models_changed.connect(self.refresh_model_combo)
 
+    def _append_status(self, message: str):
+        """Append a line to the status log and keep it scrolled to the bottom."""
+        self.index_status_text.append(message)
+        scrollbar = self.index_status_text.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
+
     def _populate_model_combo(self):
         available_models = [
             model_info["name"]
@@ -199,6 +205,8 @@ class IndexTab(QWidget):
             )
             return
 
+        self.index_status_text.clear()
+
         context_manager = self.context.context_manager
         app_data_dir = self.context.app_data_dir
 
@@ -219,12 +227,12 @@ class IndexTab(QWidget):
                 lemmatization_enabled=lemmatization_enabled,
                 stemming_enabled=stemming_enabled,
             )
-            self.index_status_text.append(f"✓ Registered directory: {folder_str}")
-            self.index_status_text.append(f"  - Model: {model}")
-            self.index_status_text.append(
+            self._append_status(f"✓ Registered directory: {folder_str}")
+            self._append_status(f"  - Model: {model}")
+            self._append_status(
                 f"  - Lemmatization: {'Enabled' if lemmatization_enabled else 'Disabled'}"
             )
-            self.index_status_text.append(
+            self._append_status(
                 f"  - Stemming: {'Enabled' if stemming_enabled else 'Disabled'}"
             )
         except DirectoryAlreadyIndexedError:
@@ -233,7 +241,7 @@ class IndexTab(QWidget):
             if force:
                 # Force re-indexing: wipe and rebuild with new settings
                 try:
-                    self.index_status_text.append(
+                    self._append_status(
                         f"🔄 Force re-indexing enabled - wiping existing index..."
                     )
 
@@ -255,18 +263,18 @@ class IndexTab(QWidget):
                         lemmatization_enabled=lemmatization_enabled,
                         stemming_enabled=stemming_enabled,
                     )
-                    self.index_status_text.append(
+                    self._append_status(
                         f"✓ Re-registered directory with new settings"
                     )
-                    self.index_status_text.append(f"  - Model: {model}")
-                    self.index_status_text.append(
+                    self._append_status(f"  - Model: {model}")
+                    self._append_status(
                         f"  - Lemmatization: {'Enabled' if lemmatization_enabled else 'Disabled'}"
                     )
-                    self.index_status_text.append(
+                    self._append_status(
                         f"  - Stemming: {'Enabled' if stemming_enabled else 'Disabled'}"
                     )
                 except Exception as e:
-                    self.index_status_text.append(f"✗ Error wiping index: {e}")
+                    self._append_status(f"✗ Error wiping index: {e}")
                     QMessageBox.critical(
                         self,
                         "Error",
@@ -275,19 +283,19 @@ class IndexTab(QWidget):
                     return
             else:
                 # Normal re-indexing: update with existing settings (don't modify context record)
-                self.index_status_text.append(
+                self._append_status(
                     f"⚠ Directory already indexed - updating index with existing settings..."
                 )
-                self.index_status_text.append(
+                self._append_status(
                     f"  - Model: {existing_dir_info['tokenizer_model_name']}"
                 )
-                self.index_status_text.append(
+                self._append_status(
                     f"  - Lemmatization: {'Enabled' if existing_dir_info.get('lemmatization_enabled', True) else 'Disabled'}"
                 )
-                self.index_status_text.append(
+                self._append_status(
                     f"  - Stemming: {'Enabled' if existing_dir_info.get('stemming_enabled', False) else 'Disabled'}"
                 )
-                self.index_status_text.append(
+                self._append_status(
                     f"💡 Tip: Check 'Force re-indexing' to rebuild with new settings"
                 )
 
@@ -328,17 +336,24 @@ class IndexTab(QWidget):
         self.index_worker.error.connect(self.on_index_error)
         self.index_worker.start()
 
-    def on_index_progress(self, message: str):
+    def on_index_progress(self, processed: int, total: int, message: str):
         """Handle indexing progress updates."""
-        self.index_status_text.append(message)
+        self._append_status(message)
+
+        if total > 0:
+            if self.progress_bar.maximum() != total:
+                self.progress_bar.setRange(0, total)
+            self.progress_bar.setValue(processed)
+        else:
+            self.progress_bar.setRange(0, 0)  # Indeterminate progress
 
     def on_index_finished(self, doc_count: int):
         """Handle indexing completion."""
         self.index_button.setEnabled(True)
         self.progress_bar.setVisible(False)
 
-        self.index_status_text.append(f"✓ Indexing completed!")
-        self.index_status_text.append(f"✓ Total documents indexed: {doc_count}")
+        self._append_status(f"✓ Indexing completed!")
+        self._append_status(f"✓ Total documents indexed: {doc_count}")
 
         # Refresh active directory and directories list across the app
         self.context.notify_indexing_finished()
@@ -352,7 +367,7 @@ class IndexTab(QWidget):
         self.index_button.setEnabled(True)
         self.progress_bar.setVisible(False)
 
-        self.index_status_text.append(f"✗ Error: {error_message}")
+        self._append_status(f"✗ Error: {error_message}")
 
         QMessageBox.critical(
             self,
